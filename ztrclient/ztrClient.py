@@ -781,7 +781,11 @@ class RelayClient(RelayConfig):
         self.tunnel_from_cache = False
 
         self._shuffle_hops()
-        finalDst = f"{self.TARGET_HOST}:{self.TARGET_PORT}"
+        # The third field is random and new on every request. The signature that
+        # travels beside this ciphertext carries a hash of this exact string, so
+        # "host:port" on its own could be recovered by trying likely values. The
+        # exit hop reads the host and port and ignores the rest.
+        finalDst = f"{self.TARGET_HOST}:{self.TARGET_PORT}:{secrets.token_urlsafe(32)}"
         try:
             final_dst_for_exit = base64.b64encode(
                 self._encrypt_for(self.exit_hop, finalDst)
