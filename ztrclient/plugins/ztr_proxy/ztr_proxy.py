@@ -1219,7 +1219,8 @@ class ProxyService:
 
     def __init__(self, config_file, host=None, port=DEFAULT_PORT, warm_pool=True, warm_max_age=WARM_MAX_AGE,
                  warm_min_uses=WARM_MIN_USES, timing_defense=False, pinned=(), telemetry=None, session_factory=None,
-                 idle_timeout=0, upgrade_http=True, isf=None):
+                 idle_timeout=0, upgrade_http=True, isf=None, encrypt=False):
+        self.encrypt = bool(encrypt) and not isf  # an ISF connection is already encrypted to your ISF
         self.config_file, self.host_arg, self.port = config_file, host, int(port)
         self.isf = isf or None  # the name of one of your ISFs (see ztr_https.list_isfs), or None for a plain route
         self.idle_timeout = idle_timeout  # seconds without traffic before a connection is closed; 0 = never. May be changed while running.
@@ -1253,6 +1254,8 @@ class ProxyService:
                               warm_pool=self.warm_pool, warm_max_age=self.warm_max_age)
         if self.isf:
             session_kwargs["isf"] = self.isf  # only passed when used, so a custom session_factory without isf= keeps working
+        if self.encrypt:
+            session_kwargs["encrypt"] = True  # likewise only passed when used
         session = self.session_factory(**session_kwargs)
         try:
             httpd = ProxyServer((host, self.port), ProxyHandler)
@@ -1273,7 +1276,8 @@ class ProxyService:
         self._threads = [serve, sampler]
         for t in self._threads:
             t.start()
-        _log(f"listening on {host}:{self.port}" + (f", every connection through your ISF {self.isf!r}" if self.isf else ""))
+        _log(f"listening on {host}:{self.port}" + (f", every connection through your ISF {self.isf!r}" if self.isf else "")
+             + (", encrypted to the exit hop" if self.encrypt else ""))
         return host, self.port
 
     def _sample(self):
@@ -1307,6 +1311,7 @@ def main():
     parser.add_argument("--config-file", default=None, help="a .ztr file in routes/ — every request goes through this route's tunnel (with --isf: optional, overrides the ISF's own route)")
     parser.add_argument("--isf", nargs="?", const="@default", default=None, metavar="NAME", help="send every connection through one of your own ISFs instead of letting the exit hop connect to the site (NAME from --list-isfs; just --isf means your default one). The ISF must allow the sites you visit. Ready tunnels are off in this mode")
     parser.add_argument("--list-isfs", action="store_true", help="list the ISFs set up on this machine and exit")
+    parser.add_argument("--encrypt", action="store_true", help="encrypt everything between this machine and the exit hop, both directions (the exit hop must support it; not used with --isf)")
     parser.add_argument("--with-timing-defense", action="store_true", help="enable the hops' own jitter/decoy traffic for every tunnel this proxy opens")
     parser.add_argument("--no-warm-pool", action="store_true", help="don't keep a ready tunnel per target (by default one is authorized in the background after each connection, so the next one to the same host starts instantly)")
     parser.add_argument("--warm-max-age", type=float, default=WARM_MAX_AGE, help=f"seconds a ready tunnel may wait unused before it's discarded (default: {WARM_MAX_AGE})")
@@ -1328,6 +1333,8 @@ def main():
         parser.error(str(e))
     if isf and args.keep_ready:
         _log("--keep-ready is ignored through an ISF", "warn")
+    if args.encrypt and isf:
+        parser.error("--encrypt is for the exit hop; --isf connections are already encrypted to your ISF")
     if args.idle_timeout and args.idle_timeout < MIN_IDLE_TIMEOUT:
         parser.error(f"--idle-timeout must be 0 (never) or at least {MIN_IDLE_TIMEOUT} seconds")
     pins = []
@@ -1340,7 +1347,8 @@ def main():
 
     service = ProxyService(args.config_file, host=host, port=args.port, warm_pool=not args.no_warm_pool,
                            warm_max_age=args.warm_max_age, warm_min_uses=args.warm_min_uses,
-                           timing_defense=args.with_timing_defense, pinned=pins, idle_timeout=args.idle_timeout, isf=isf)
+                           timing_defense=args.with_timing_defense, pinned=pins, idle_timeout=args.idle_timeout, isf=isf,
+                           encrypt=args.encrypt)
     service.start()
     print(f"ztr_proxy listening on {service.host}:{service.port} — HTTP proxy: -x http://{service.host}:{service.port}   "
           f"SOCKS5: --socks5-hostname {service.host}:{service.port}" + (f"   via ISF {isf!r}" if isf else ""))

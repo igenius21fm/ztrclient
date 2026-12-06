@@ -1,3 +1,4 @@
+from utils import seal
 from utils.crypt_bot import CryptBot
 import socket
 import sys
@@ -122,6 +123,19 @@ class StaleTunnelError(NetworkError):
 
 class ProtocolError(TunnelError):
     """A hop responded, but the response wasn't decryptable, verifiable, or valid JSON."""
+
+
+class StreamCutError(TunnelError, ConnectionError):
+    """An encrypted connection closed before the exit hop marked the stream complete."""
+
+
+class StreamRejectedError(CryptoError, ConnectionError):
+    """Data on an encrypted connection failed authentication."""
+
+
+EXIT_ENCRYPTION_UNSUPPORTED = "the exit hop of this route does not support encryption yet"
+# How an exit hop without the support answers an authorization that asks for it.
+_BAD_DESTINATION = "ERROR:EXIT_HOP BAD FINAL DESTINATION SETUP"
 
 
 class CacheError(ZTRClientError):
@@ -540,6 +554,8 @@ class RelayClient(RelayConfig):
         self.worker_id = ""
         self.timing_defense = False
         self.secure_transport = False
+        self.exit_encryption = False
+        self._seal_secret = None
         self.we_recipient_pubkey_path = None
         # Deliberately separate from self.crypt (hop-authorization identity)
         # — a target reached via with_encryption() should only need to trust
@@ -742,6 +758,22 @@ class RelayClient(RelayConfig):
         self.secure_transport = True
         return self
     
+    def with_exit_encryption(self):
+        """Encrypt everything between this client and the exit hop, in both directions. Call before
+        set_tunnel(ttl=..., native=False), then move data through open_encrypted(sock). The exit hop must
+        support it; one that does not refuses the authorization, and nothing is sent."""
+        if self.transport_type not in ("tcp", "udp"):
+            raise ConfigError("encryption to the exit hop is available for TCP and UDP")
+        self.exit_encryption = True
+        return self
+
+    def open_encrypted(self, sock: socket.socket):
+        """Wrap a connection to the entry hop, made after set_tunnel() on an encrypted tunnel. A TCP
+        client gets an EncryptedStream; a UDP client gets EncryptedDatagrams around its connected socket."""
+        if not self.exit_encryption or not self._seal_secret:
+            raise TunnelError("no encrypted tunnel is set up; call with_exit_encryption() and set_tunnel() first")
+        return (EncryptedDatagrams if self.transport_type == "udp" else EncryptedStream)(self, sock)
+
     def set_log(self, msg:str):
         if self.debug:
             self.logger.info(msg)
@@ -760,7 +792,7 @@ class RelayClient(RelayConfig):
             self.secret_key,
             self.secure_transport,
             self.timing_defense
-        ]]
+        ] + (["s1"] if self.exit_encryption else [])]
         return self.sha256("_".join(components))
 
     def request_hop_authorization(self, ttl:int=86400, native=True):
@@ -769,6 +801,8 @@ class RelayClient(RelayConfig):
             data_sent_from((h[n] to h[n + 1])...len(h))
         """
         self.set_log("request_hop_authorization")
+        if self.exit_encryption and native:
+            raise ProtocolError("encryption to the exit hop needs native=False")
         self.tunnel_id = self.create_tunnel_id(ttl=ttl, native=native)
         #1. Check SQLite Cache
         self._tunnel_args = (ttl, native)
@@ -777,15 +811,20 @@ class RelayClient(RelayConfig):
             self.set_log(f"[CACHE HIT] Returning cached HRR authorization for tunnel {self.tunnel_id[:8]}...")
             self.session_id = session_id
             self.tunnel_from_cache = True
+            self._seal_secret = cached_response.pop("@seal_secret", None)
             return cached_response
         self.tunnel_from_cache = False
 
         self._shuffle_hops()
-        # The third field is random and new on every request. The signature that
-        # travels beside this ciphertext carries a hash of this exact string, so
-        # "host:port" on its own could be recovered by trying likely values. The
-        # exit hop reads the host and port and ignores the rest.
-        finalDst = f"{self.TARGET_HOST}:{self.TARGET_PORT}:{secrets.token_urlsafe(32)}"
+        # The destination is a JSON object only the exit hop can read. It always carries a random value, new
+        # on every request: the signature that travels beside this ciphertext holds a hash of this exact
+        # string, so a bare host and port could be recovered by trying likely values.
+        # With encryption to the exit hop, "s1" asks for it and the random value is the secret.
+        secret = secrets.token_urlsafe(32)
+        destination = {"host": self.TARGET_HOST, "port": int(self.TARGET_PORT), "random": secret}
+        if self.exit_encryption:
+            destination[seal.FORMAT] = True
+        finalDst = json.dumps(destination, separators=(",", ":"))
         try:
             final_dst_for_exit = base64.b64encode(
                 self._encrypt_for(self.exit_hop, finalDst)
@@ -838,13 +877,22 @@ class RelayClient(RelayConfig):
                 f"error_code={decrypted_msg.get('error_code')} error={decrypted_msg.get('error')}"
             )
 
+        if (self.exit_encryption and not decrypted_msg.get("status")
+                and _BAD_DESTINATION in str(decrypted_msg.get("error"))):
+            # Not a failed hop: the route works, but not with encryption.
+            return {"status": False, "error_code": 7833, "error": EXIT_ENCRYPTION_UNSUPPORTED}
+
         if decrypted_msg.get("error_code") == 9: # HOP that failed
             hop = self.get_hop_from_hop_id(decrypted_msg.get('hop_id'))
             decrypted_msg['@sys_next_hop'] = self.next_after(self.hops, hop)
             self.failed_hops.add(decrypted_msg['@sys_next_hop'])
 
         if decrypted_msg.get("status"):
-            self.tunnel_cache.set(self.tunnel_id,self.session_id,decrypted_msg, ttl_seconds=ttl, port=self.PORT)
+            saved = decrypted_msg
+            if self.exit_encryption:
+                self._seal_secret = secret
+                saved = {**decrypted_msg, "@seal_secret": secret}
+            self.tunnel_cache.set(self.tunnel_id,self.session_id,saved, ttl_seconds=ttl, port=self.PORT)
 
         return decrypted_msg
 
@@ -859,6 +907,8 @@ class RelayClient(RelayConfig):
                 return None
             res = self.request_hop_authorization(ttl=ttl, native=native)
 
+            if res and res.get("error") == EXIT_ENCRYPTION_UNSUPPORTED:
+                return res
             if res and  res.get("status"):
                 return res
 
@@ -1015,3 +1065,110 @@ class RelayClient(RelayConfig):
             payload = decrypted
 
         return payload, session_id
+
+
+class EncryptedStream:
+    """One connection whose data only this client and the exit hop can read. send() and recv() work like
+    a socket's. recv() returns b"" only when the exit hop has marked the stream complete; a connection
+    that closes before that raises StreamCutError."""
+
+    def __init__(self, client: RelayClient, sock: socket.socket):
+        self._client = client
+        self._sock = sock
+        self._session = client.session_id.encode("utf-8")
+        self._seal = seal.ClientSeal(client._seal_secret)
+        self._ready = bytearray()
+        self._answered = False
+        self._sending = threading.Lock()   # records are numbered and sent in one step
+
+    def send(self, data: bytes) -> None:
+        with self._sending:
+            frames = b"".join(struct.pack(">I63s1s", len(p), self._session, seal.FLAG) + p
+                              for p in self._seal.upload_payloads(data))
+            try:
+                self._sock.sendall(frames)
+            except OSError as e:
+                raise NetworkError(f"failed to send data over the tunnel: {e}") from e
+
+    def _cut(self, why: str) -> StreamCutError:
+        # A saved authorization that gets no answer at all is no longer honoured by the exit hop (it restarted,
+        # or the session ran out), so forget it: the next set_tunnel() authorizes afresh.
+        if not self._answered and self._client.tunnel_from_cache:
+            self._client.forget_tunnel()
+        return StreamCutError(why)
+
+    def recv(self, nbytes: int) -> bytes:
+        while not self._ready and not self._seal.ended:
+            try:
+                received = self._sock.recv(65536)
+            except socket.timeout:
+                raise NetworkError("read timed out") from None
+            except OSError as e:
+                raise self._cut(f"connection dropped while receiving data over the tunnel: {e}") from e
+            if not received:
+                raise self._cut("the connection closed before the exit hop marked the stream complete")
+            self._answered = True
+            try:
+                self._ready.extend(self._seal.feed(received))
+            except seal.SealError as e:
+                raise StreamRejectedError(f"data from the tunnel was rejected: {e}") from e
+        data = bytes(self._ready[:nbytes])
+        del self._ready[:nbytes]
+        return data
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+# The largest datagram an encrypted UDP tunnel carries: what one UDP packet holds, less the frame
+# header and the encryption.
+MAX_ENCRYPTED_DATAGRAM = 65507 - 68 - seal.DATAGRAM_OVERHEAD
+
+
+class EncryptedDatagrams:
+    """A UDP socket, connected to the entry hop, whose datagrams only this client and the exit hop can
+    read. send() and recv() carry one datagram each. As with any UDP, datagrams can be lost or arrive out
+    of order; altered and repeated ones are dropped.
+
+    An exit hop that restarts goes silent without an error. If replies stop, call the client's
+    reauthorize() and use a new socket."""
+
+    def __init__(self, client: RelayClient, sock: socket.socket):
+        self._client = client
+        self._sock = sock
+        self._session = client.session_id.encode("utf-8")
+        self._seal = seal.ClientDatagrams(client._seal_secret)
+        self._sent = self._answered = False
+
+    def send(self, data: bytes) -> None:
+        if len(data) > MAX_ENCRYPTED_DATAGRAM:
+            raise ProtocolError(f"a datagram can hold at most {MAX_ENCRYPTED_DATAGRAM} bytes on an encrypted tunnel")
+        payload = self._seal.seal(data)
+        try:
+            self._sock.send(struct.pack(">I63s1s", len(payload), self._session, seal.FLAG) + payload)
+        except OSError as e:
+            raise NetworkError(f"failed to send data over the tunnel: {e}") from e
+        self._sent = True
+
+    def recv(self, nbytes: int = 65535) -> bytes:
+        """The next authentic datagram. Uses the socket's timeout."""
+        while True:
+            try:
+                received = self._sock.recv(65535)
+            except socket.timeout:
+                # An exit hop that no longer honours a saved authorization (it restarted, or the session
+                # ran out) says nothing at all, so forget the copy: the next set_tunnel() authorizes afresh.
+                if self._sent and not self._answered and self._client.tunnel_from_cache:
+                    self._client.forget_tunnel()
+                raise NetworkError("read timed out") from None
+            except OSError as e:
+                raise NetworkError(f"failed to receive data over the tunnel: {e}") from e
+            try:
+                data = self._seal.open(received)
+            except seal.SealError:
+                continue    # not from the exit hop, or a repeat
+            self._answered = True
+            return data[:nbytes]
+
+    def close(self) -> None:
+        self._sock.close()

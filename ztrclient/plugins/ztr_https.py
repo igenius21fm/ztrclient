@@ -62,6 +62,16 @@ timeouts, multipart/form-data uploads (files=), streaming responses
 (stream=True, Session-based only — see request()'s docstring), and a
 verify=/cert= knob for TLS validation.
 
+Encrypted to the exit hop — `encrypt=True`:
+
+    with ztr_https.Session(config_file="route.ztr", encrypt=True) as s:
+        s.get("https://example.com/")
+
+Everything between this client and the exit hop is encrypted, in both directions: replies too, including
+the certificate a TLS 1.2 site sends in the clear. The exit hop still reads what it forwards, so keep using
+https. An exit hop without the support refuses the authorization, and nothing is sent. Not used with
+`isf=`, which is already encrypted from this machine to your ISF.
+
 Through your own ISF — `isf=`:
 
     resp = ztr_https.get("https://example.com/", isf="home")   # a named ISF
@@ -100,7 +110,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _ZTR_CLIENT_DIR = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, _ZTR_CLIENT_DIR)
 sys.path.insert(0, os.path.join(_ZTR_CLIENT_DIR, "utils"))
-from ztrClient import RelayClient, TunnelError, NetworkError  # noqa: E402
+from ztrClient import RelayClient, TunnelError, NetworkError, StreamCutError, EXIT_ENCRYPTION_UNSUPPORTED  # noqa: E402
 
 
 class HTTPProtocolError(TunnelError):
@@ -116,8 +126,12 @@ class _TunnelIO:
     def __init__(self, sock: socket.socket, client: RelayClient):
         self._sock = sock
         self._client = client
+        self._stream = client.open_encrypted(sock) if getattr(client, "exit_encryption", False) else None
 
     def send(self, data: bytes, for_exit: bool = True) -> None:
+        if self._stream is not None:  # everything is encrypted for the exit hop, so for_exit has nothing to add
+            self._stream.send(data)
+            return
         # Nothing an entry or middle hop needs to read to do its job ever
         # goes through here, so anything that would tell them something
         # about the target is wrapped for the exit hop's eyes only
@@ -132,6 +146,8 @@ class _TunnelIO:
         self._client.send_HTH(self._sock, data, self._client.session_id, encrypt_payload=False, for_exit=for_exit)
 
     def recv(self, nbytes: int) -> bytes:
+        if self._stream is not None:
+            return self._stream.recv(nbytes)
         try:
             return self._sock.recv(nbytes)
         except socket.timeout:
@@ -769,9 +785,13 @@ class Session:
         with_timing_defense: bool = False,
         entry_port: int = None,
         isf=None,
+        encrypt: bool = False,
     ):
         if config_file is None and not isf:
             raise ValueError("config_file is required unless isf= is given")
+        if encrypt and isf:
+            raise ValueError("encrypt= is for the exit hop; an isf= connection is already encrypted to your ISF")
+        self._encrypt = bool(encrypt)
         self._isf = isf if isf else None  # a name, True, or a Target; None = the exit hop connects to the site
         self._isf_target = None
         self._config_file = config_file
@@ -829,15 +849,29 @@ class Session:
         client.set_target_port(port)
         if self._with_timing_defense:
             client.with_timing_defense()
+        if self._encrypt:
+            client.with_exit_encryption()
 
         result = client.set_tunnel(ttl=self._ttl, native=False, reset=fresh)
+        if self._encrypt and result and result.get("error") == EXIT_ENCRYPTION_UNSUPPORTED:
+            raise TunnelError(f"{EXIT_ENCRYPTION_UNSUPPORTED}: turn encryption off, or use a route with another exit")
         if not result or not result.get("status"):
             raise TunnelError(f"tunnel authorization failed for {domain}:{port}: {result}")
 
         sock = socket.create_connection((client.entry_hop, client.PORT), timeout=15)
+        saved = client.tunnel_from_cache
         io = _TunnelIO(sock, client)
         if scheme == "https":
-            conn = _TLSTunnel(io, server_hostname=domain, ssl_context=self._make_ssl_context())
+            try:
+                conn = _TLSTunnel(io, server_hostname=domain, ssl_context=self._make_ssl_context())
+            except StreamCutError:
+                io.close()
+                if not saved or fresh:
+                    raise
+                # The exit hop no longer honours this saved authorization (it restarted, for one). Nothing
+                # but the handshake was sent, so authorize again and start over. Session's own method by
+                # name: a subclass's _open_connection need not take fresh=.
+                return Session._open_connection(self, scheme, domain, port, fresh=True)
         else:
             conn = io
         return conn, client
@@ -1122,7 +1156,7 @@ class Session:
         self.close()
 
 
-def request(method: str, url: str, config_file: str = None, verify=True, cert=None, with_timing_defense=False, isf=None, **kwargs) -> Response:
+def request(method: str, url: str, config_file: str = None, verify=True, cert=None, with_timing_defense=False, isf=None, encrypt=False, **kwargs) -> Response:
     """One-shot convenience — opens a Session, makes one request, closes
     it. For more than one request to the same target, use Session
     directly so the tunnel/TLS connection gets reused. stream=True isn't
@@ -1130,7 +1164,7 @@ def request(method: str, url: str, config_file: str = None, verify=True, cert=No
     directly for that."""
     if kwargs.get("stream"):
         raise ValueError("stream=True needs a Session kept open by the caller — use ztr_https.Session directly")
-    with Session(config_file=config_file, verify=verify, cert=cert, with_timing_defense=with_timing_defense, isf=isf) as session:
+    with Session(config_file=config_file, verify=verify, cert=cert, with_timing_defense=with_timing_defense, isf=isf, encrypt=encrypt) as session:
         return session.request(method, url, **kwargs)
 
 

@@ -55,6 +55,7 @@ DEFAULT_SETTINGS = {
     "idle": 0,  # seconds a connection may sit quiet before it is closed; 0 = never
     "mask": False,  # show host names and addresses abbreviated on screen
     "upgrade_http": True,  # redirect plain http:// to https:// instead of carrying it in the clear
+    "encrypt": False,  # encrypt everything to the exit hop, both directions
     "isf": "",  # the name of one of your ISFs to send everything through; "" = the exit hop connects to the sites
 }
 
@@ -3060,7 +3061,7 @@ def build_app():
                 s["route"], host=(s.get("host") or None), port=int(s["port"]), warm_pool=bool(s["warm"]),
                 warm_max_age=float(s["max_age"]), warm_min_uses=int(s["min_uses"]), timing_defense=bool(s["timing"]),
                 pinned=[tuple(p) for p in s.get("pinned", [])], idle_timeout=int(s.get("idle") or 0),
-                upgrade_http=bool(s.get("upgrade_http", True)), isf=isf)
+                upgrade_http=bool(s.get("upgrade_http", True)), isf=isf, encrypt=bool(s.get("encrypt")))
 
             def work():
                 try:
@@ -3857,6 +3858,7 @@ def build_app():
             age = tk.StringVar(value=str(int(s["max_age"])))
             timing = tk.BooleanVar(value=bool(s["timing"]))
             upgrade = tk.BooleanVar(value=bool(s.get("upgrade_http", True)))
+            encrypt = tk.BooleanVar(value=bool(s.get("encrypt")))
             auto = tk.BooleanVar(value=bool(s["autostart"]))
             idle = tk.StringVar(value=(str(int(s["idle"]) // 60) if int(s.get("idle") or 0) % 60 == 0 else str(round(int(s["idle"]) / 60, 1))) if s.get("idle") else "0")
             ttk.Label(body, text="Settings", style="H.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
@@ -3908,17 +3910,20 @@ def build_app():
             Check(body, text="Upgrade HTTP to HTTPS (recommended)", variable=upgrade,
                   command=_sync_upgrade_hint).grid(row=17, column=0, columnspan=2, sticky="w")
             _sync_upgrade_hint()
-            section(19, "Window")
-            Check(body, text="Start the proxy when this window opens", variable=auto).grid(row=20, column=0, columnspan=2, sticky="w")
+            Check(body, text="Encrypt to the exit hop", variable=encrypt).grid(row=19, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            hint(20, "Replies too, so the hops before the exit can't read them. The exit still reads what isn't https. "
+                     "Not every exit supports it yet.", indent=True)
+            section(21, "Window")
+            Check(body, text="Start the proxy when this window opens", variable=auto).grid(row=22, column=0, columnspan=2, sticky="w")
             note = ttk.Label(body, text="", style="Dim.TLabel")
-            note.grid(row=21, column=0, columnspan=2, sticky="w", pady=(12, 0))
+            note.grid(row=23, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
             def done():
                 try:
                     idle_seconds = int(round(float(idle.get().strip() or "0") * 60))
                     new = dict(s, port=int(port.get()), host=host.get().strip(), warm=warm.get(), min_uses=max(1, int(uses.get())),
                                max_age=max(20, float(age.get())), timing=timing.get(), autostart=auto.get(), idle=idle_seconds,
-                               upgrade_http=bool(upgrade.get()))
+                               upgrade_http=bool(upgrade.get()), encrypt=bool(encrypt.get()))
                     if not 1 <= new["port"] <= 65535:
                         raise ValueError
                     if idle_seconds < 0 or 0 < idle_seconds < ztr_proxy.MIN_IDLE_TIMEOUT:
@@ -3927,7 +3932,7 @@ def build_app():
                 except ValueError:
                     note.configure(text="The port, visits, seconds and minutes need to be numbers.", foreground=RED)
                     return
-                changed = any(new[k] != s[k] for k in ("port", "host", "warm", "min_uses", "max_age", "timing"))
+                changed = any(new[k] != s.get(k) for k in ("port", "host", "warm", "min_uses", "max_age", "timing", "encrypt"))
                 upgrade_changed = new["upgrade_http"] != s.get("upgrade_http", True)
                 s.update(new)
                 if self.service is not None:  # the idle time and the upgrade apply at once, no restart needed
@@ -3942,7 +3947,7 @@ def build_app():
                 if changed and self.state == "running":
                     self.toast("Restarting the proxy to apply the changes…", "info")
                     self.restart()
-            Btn(body, text="Done", style="Primary.TButton", command=done).grid(row=22, column=0, columnspan=2, sticky="e", pady=(18, 0))
+            Btn(body, text="Done", style="Primary.TButton", command=done).grid(row=24, column=0, columnspan=2, sticky="e", pady=(18, 0))
             win.bind("<Escape>", lambda e: (setattr(self, "settings_win", None), win.destroy()))
             win.bind("<Return>", lambda e: done())
             win.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "settings_win", None), win.destroy()))
