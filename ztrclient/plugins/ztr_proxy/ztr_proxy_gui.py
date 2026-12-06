@@ -55,7 +55,7 @@ DEFAULT_SETTINGS = {
     "idle": 0,  # seconds a connection may sit quiet before it is closed; 0 = never
     "mask": False,  # show host names and addresses abbreviated on screen
     "upgrade_http": True,  # redirect plain http:// to https:// instead of carrying it in the clear
-    "encrypt": False,  # encrypt everything to the exit hop, both directions
+    "encrypt": True,  # sealed tunnels: encrypt everything to the exit hop, both directions (on unless switched off)
     "isf": "",  # the name of one of your ISFs to send everything through; "" = the exit hop connects to the sites
 }
 
@@ -1177,8 +1177,12 @@ def build_app():
             if self._command:
                 return self._command()
 
-    def _dialog(parent, title):
-        """A rounded modal window centred on `parent`. Returns (window, body frame)."""
+    def _dialog(parent, title, scroll=False):
+        """A rounded modal window centred on `parent`. Returns (window, body frame).
+
+        With scroll=True the body scrolls when the screen is too short for it, and
+        `win.footer` is a strip that stays in view under it: put the buttons there.
+        """
         top = parent.winfo_toplevel()
         win = tk.Toplevel(top)
         win.withdraw()
@@ -1186,17 +1190,51 @@ def build_app():
         win.configure(bg=BG)
         win.transient(top)
         win.resizable(False, False)
-        card = Card(win, radius=14, pad=(22, 18), bg=BG)
-        card.pack(padx=14, pady=14, fill="both", expand=True)
+        if not scroll:
+            card = Card(win, radius=14, pad=(22, 18), bg=BG)
+            card.pack(padx=14, pady=14, fill="both", expand=True)
+            return win, card.body
+        win.footer = tk.Frame(win, bg=BG, bd=0, highlightthickness=0)
+        win.footer.pack(side="bottom", fill="x", padx=28, pady=(0, 16))
+        holder = tk.Frame(win, bg=BG, bd=0, highlightthickness=0)
+        holder.pack(side="top", fill="both", expand=True)
+        cv = tk.Canvas(holder, bg=BG, bd=0, highlightthickness=0)
+        bar = ttk.Scrollbar(holder, orient="vertical", command=cv.yview, style="Thin.Vertical.TScrollbar")
+        inner = tk.Frame(cv, bg=BG, bd=0, highlightthickness=0)
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        cv.configure(yscrollcommand=bar.set)
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.pack(side="left", fill="both", expand=True)
+        card = Card(inner, radius=14, pad=(22, 18), bg=BG)
+        card.pack(padx=14, pady=(14, 8), fill="both", expand=True)
+
+        def wheel(e):
+            if bar.winfo_ismapped():
+                cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1, "units")
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            win.bind_all(seq, wheel, add="+")
+        win.bind("<Destroy>", lambda e: [win.unbind_all(seq) for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>")] if e.widget is win else None, add="+")
+        win._scroll = (cv, bar, inner)
         return win, card.body
 
     def _place(win, parent):
         """Shows a window near the top of `parent`, without blocking it."""
         top = parent.winfo_toplevel()
         win.update_idletasks()
-        w = win.winfo_reqwidth()
+        screen_h = win.winfo_screenheight()
+        scroll = getattr(win, "_scroll", None)
+        if scroll is not None:
+            cv, bar, inner = scroll
+            need = inner.winfo_reqheight()
+            room = max(240, screen_h - 120) - (win.footer.winfo_reqheight() + 16)  # screen less title bar, panel and buttons
+            cv.configure(width=inner.winfo_reqwidth(), height=min(need, room))
+            if need > room:
+                bar.pack(side="right", fill="y", before=cv)
+            win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
         x = top.winfo_rootx() + top.winfo_width() - w - 40
         y = top.winfo_rooty() + 70
+        y = min(y, screen_h - h - 60)  # the whole window, buttons included, stays on screen
         win.geometry(f"+{max(0, x)}+{max(0, y)}")
         win.deiconify()
         win.focus_set()
@@ -1543,6 +1581,7 @@ def build_app():
             self.rtts = {}
             self.toast_job = None
             self.settings_win = None
+            self.sealed_win = None
             self.page = None
             self._log_seen = 0
             self._failed_seen = 0
@@ -1653,6 +1692,22 @@ def build_app():
             self.paint_dot(DIM)
             self.state_label = ttk.Label(pill.body, text="Stopped", style="Dim.TLabel")
             self.state_label.grid(row=0, column=1)
+            # a small padlock after the status while the proxy seals its tunnels to the exit hop
+            self.lock = tk.Canvas(pill.body, width=14, height=15, bg=CARD, highlightthickness=0)
+            self.lock.create_arc(3, 1, 11, 9, start=0, extent=180, style="arc", outline=GREEN, width=2)
+            self.lock.create_line(3, 5, 3, 8, fill=GREEN, width=2)
+            self.lock.create_line(11, 5, 11, 8, fill=GREEN, width=2)
+            self.lock.create_rectangle(1, 7, 13, 14, fill=GREEN, outline=GREEN)
+            self.lock.create_oval(6, 9, 8, 11, fill=CARD, outline=CARD)
+            self.lock.create_rectangle(6.5, 10, 7.5, 12.5, fill=CARD, outline=CARD)
+            self.lock.grid(row=0, column=2, padx=(7, 0))
+            self.lock.grid_remove()
+            self.unsealed = ttk.Label(pill.body, text="⚠ not sealed", style="Dim.TLabel", foreground=AMBER)
+            self.unsealed.grid(row=0, column=3, padx=(8, 0))
+            self.unsealed.grid_remove()
+            for w in (self.lock, self.unsealed):  # click either one for an explanation
+                w.configure(cursor="hand2")
+                w.bind("<Button-1>", lambda e: self.open_sealed_help())
             self.toggle_btn = Btn(head, text="Start proxy", command=self.toggle, style="Primary.TButton")
             self.toggle_btn.grid(row=0, column=2, padx=(0, 10))
             self.mask_btn = Btn(head, text="Show names" if MASK["on"] else "Hide names", style="Ghost.TButton", command=self.toggle_mask)
@@ -3061,7 +3116,7 @@ def build_app():
                 s["route"], host=(s.get("host") or None), port=int(s["port"]), warm_pool=bool(s["warm"]),
                 warm_max_age=float(s["max_age"]), warm_min_uses=int(s["min_uses"]), timing_defense=bool(s["timing"]),
                 pinned=[tuple(p) for p in s.get("pinned", [])], idle_timeout=int(s.get("idle") or 0),
-                upgrade_http=bool(s.get("upgrade_http", True)), isf=isf, encrypt=bool(s.get("encrypt")))
+                upgrade_http=bool(s.get("upgrade_http", True)), isf=isf, encrypt=bool(s.get("encrypt", True)))
 
             def work():
                 try:
@@ -3094,6 +3149,14 @@ def build_app():
                 label = f"Running · {self.service.host}:{self.service.port}"
             self.paint_dot(color)
             self.state_label.configure(text=label)
+            if state == "running" and self.service and self.service.encrypt:
+                self.lock.grid()
+            else:
+                self.lock.grid_remove()
+            if state == "running" and self.service and not self.service.encrypt and not self.service.isf:
+                self.unsealed.grid()  # through an ISF the connection is already encrypted to the ISF, so no warning there
+            else:
+                self.unsealed.grid_remove()
             self.toggle_btn.configure(text=button, state="disabled" if state == "starting" else "normal",
                                       style="Danger.TButton" if state == "running" else "Primary.TButton")
             self.route_combo.inner.configure(state="disabled" if state != "stopped" else "readonly")
@@ -3109,6 +3172,8 @@ def build_app():
             host, port = self.address()
             self.addr_http.configure(text=f"{host}:{port}")
             self.addr_socks.configure(text=f"socks5h://{host}:{port}")
+            name = {"stopped": "Stopped", "starting": "Starting", "running": "Running"}.get(getattr(self, "state", "stopped"), "Stopped")
+            self.root.title(f"{APP_NAME} · {host}:{port} · {name}")  # the taskbar shows the address and state too
 
         # ── ISF choice ───────────────────────────────────────────────────
         NO_ISF = "None — the exit hop connects to the site"
@@ -3490,6 +3555,8 @@ def build_app():
                 bits.append(f"Refused before any tunnel was opened — it matches your blocklist entry {c['error'].split(': ', 1)[-1]}.")
             elif c["error"]:
                 bits.append(f"Failed: {c['error']}")
+            if c.get("encrypted"):
+                bits.append("Encrypted to your exit hop in both directions.")
             if c.get("insecure"):
                 bits.append("⚠ Sent as plain HTTP — unencrypted past your exit hop. Turn the HTTP→HTTPS upgrade back on in Settings.")
             self.detail_label.configure(text=mask_text("\n".join(bits)),
@@ -3718,8 +3785,9 @@ def build_app():
         def show_check(self, r):
             self.test_btn.configure(state="normal", text="Test connection")
             if r["ok"]:
+                sealed = " Encrypted to your exit hop." if self.service is not None and self.service.encrypt else ""
                 self.test_result.configure(text=f"Works — the page loaded in {fmt_seconds(r['total'])} "
-                                                f"(tunnel after {fmt_seconds(r['tunnel'])}). {r['detail']}", foreground=GREEN)
+                                                f"(tunnel after {fmt_seconds(r['tunnel'])}). {r['detail']}{sealed}", foreground=GREEN)
             else:
                 self.test_result.configure(text=f"That didn't work: {r['detail']}", foreground=RED)
 
@@ -3847,7 +3915,7 @@ def build_app():
             if self.settings_win is not None and self.settings_win.winfo_exists():
                 self.settings_win.lift()
                 return
-            win, body = _dialog(self.root, "Settings")
+            win, body = _dialog(self.root, "Settings", scroll=True)
             self.settings_win = win
             body.columnconfigure(1, weight=1)
             s = self.settings
@@ -3858,7 +3926,7 @@ def build_app():
             age = tk.StringVar(value=str(int(s["max_age"])))
             timing = tk.BooleanVar(value=bool(s["timing"]))
             upgrade = tk.BooleanVar(value=bool(s.get("upgrade_http", True)))
-            encrypt = tk.BooleanVar(value=bool(s.get("encrypt")))
+            encrypt = tk.BooleanVar(value=bool(s.get("encrypt", True)))
             auto = tk.BooleanVar(value=bool(s["autostart"]))
             idle = tk.StringVar(value=(str(int(s["idle"]) // 60) if int(s.get("idle") or 0) % 60 == 0 else str(round(int(s["idle"]) / 60, 1))) if s.get("idle") else "0")
             ttk.Label(body, text="Settings", style="H.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
@@ -3910,9 +3978,21 @@ def build_app():
             Check(body, text="Upgrade HTTP to HTTPS (recommended)", variable=upgrade,
                   command=_sync_upgrade_hint).grid(row=17, column=0, columnspan=2, sticky="w")
             _sync_upgrade_hint()
-            Check(body, text="Encrypt to the exit hop", variable=encrypt).grid(row=19, column=0, columnspan=2, sticky="w", pady=(10, 0))
-            hint(20, "Replies too, so the hops before the exit can't read them. The exit still reads what isn't https. "
-                     "Not every exit supports it yet.", indent=True)
+            seal_hint = ttk.Label(body, text="", style="Dim.TLabel", wraplength=400, justify="left")
+            seal_hint.grid(row=20, column=0, columnspan=2, sticky="w", padx=(26, 0), pady=(2, 0))
+
+            def _sync_seal_hint():
+                if encrypt.get():
+                    seal_hint.configure(
+                        text="Encrypts what you send and what comes back, as far as the exit hop, so the hops before it can't read it. "
+                             "The exit still reads what isn't https.", foreground=DIM)
+                else:
+                    seal_hint.configure(
+                        text="⚠ Off — what you send and receive crosses the entry and middle hops without this encryption, so "
+                             "they can read anything that isn't https. Leave this on unless you must.", foreground=AMBER)
+            Check(body, text="Sealed tunnels", variable=encrypt, command=_sync_seal_hint).grid(row=19, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            Btn(body, text="How it works", style="Ghost.Small.TButton", command=self.open_sealed_help).grid(row=19, column=1, sticky="e", pady=(10, 0))
+            _sync_seal_hint()
             section(21, "Window")
             Check(body, text="Start the proxy when this window opens", variable=auto).grid(row=22, column=0, columnspan=2, sticky="w")
             note = ttk.Label(body, text="", style="Dim.TLabel")
@@ -3934,6 +4014,7 @@ def build_app():
                     return
                 changed = any(new[k] != s.get(k) for k in ("port", "host", "warm", "min_uses", "max_age", "timing", "encrypt"))
                 upgrade_changed = new["upgrade_http"] != s.get("upgrade_http", True)
+                was_sealed = bool(s.get("encrypt", True))
                 s.update(new)
                 if self.service is not None:  # the idle time and the upgrade apply at once, no restart needed
                     self.service.idle_timeout = int(new["idle"])
@@ -3942,15 +4023,103 @@ def build_app():
                 self.settings_win = None
                 win.destroy()
                 self.update_addresses()
+                if was_sealed and not new["encrypt"]:
+                    self.toast("Sealed tunnels are OFF — your traffic is no longer encrypted to the exit hop.", "warn", 6000)
                 if upgrade_changed and not new["upgrade_http"]:
                     self.toast("HTTP→HTTPS upgrade is OFF — http:// sites now leave your exit hop unencrypted.", "warn", 6000)
                 if changed and self.state == "running":
                     self.toast("Restarting the proxy to apply the changes…", "info")
                     self.restart()
-            Btn(body, text="Done", style="Primary.TButton", command=done).grid(row=24, column=0, columnspan=2, sticky="e", pady=(18, 0))
+            Btn(win.footer, text="Done", style="Primary.TButton", command=done).pack(side="right")
             win.bind("<Escape>", lambda e: (setattr(self, "settings_win", None), win.destroy()))
             win.bind("<Return>", lambda e: done())
             win.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "settings_win", None), win.destroy()))
+            _place(win, self.root)
+
+        def open_sealed_help(self):
+            """Explains what Sealed tunnels do and where they stop, including how TLS 1.2 and TLS 1.3 sites differ."""
+            if self.sealed_win is not None and self.sealed_win.winfo_exists():
+                self.sealed_win.lift()
+                return
+            win, body = _dialog(self.root, "Sealed tunnels", scroll=True)
+            self.sealed_win = win
+            body.columnconfigure(0, weight=1)
+            wrap = 560
+
+            def close():
+                self.sealed_win = None
+                win.destroy()
+            on = bool(self.service and self.service.encrypt)
+            isf = bool(self.service and self.service.isf)
+            ttk.Label(body, text="Sealed tunnels", style="H.TLabel").grid(row=0, column=0, sticky="w")
+            if isf:
+                status, color = "Not used: this proxy sends through your ISF, which is already encrypted to your ISF.", DIM
+            elif on:
+                status, color = "On for this proxy: everything between this computer and your exit hop is encrypted.", GREEN
+            elif self.service is not None:
+                status, color = "Off for this proxy: the hops before your exit can read what isn't https.", AMBER
+            else:
+                status = "On" if bool(self.settings.get("encrypt", True)) else "Off"
+                status, color = f"{status} in Settings. It applies the next time the proxy starts.", DIM
+            ttk.Label(body, text=status, style="Dim.TLabel", foreground=color, wraplength=wrap, justify="left").grid(row=1, column=0, sticky="w", pady=(4, 0))
+            row = [2]
+
+            def para(head, text):
+                r = row[0]
+                ttk.Label(body, text=head.upper(), style="Dim.TLabel").grid(row=r, column=0, sticky="w", pady=(16, 4))
+                ttk.Label(body, text=text, wraplength=wrap, justify="left").grid(row=r + 1, column=0, sticky="w")
+                row[0] += 2
+            para("What it does",
+                 "Your route has three hops. A sealed tunnel encrypts everything you send and everything that comes back "
+                 "between this computer and the last one, your exit hop, with a key only the two of you have. The entry "
+                 "and middle hops pass along bytes they cannot read, in both directions. It is on by default and applies "
+                 "to every connection this proxy opens.")
+            para("What the hops can see",
+                 "Whether the site uses https is what matters, and for https, which TLS version it speaks. Your requests "
+                 "are already hidden from the hops before the exit. What changes is the reply.")
+            grid = ttk.Frame(body, style="Card.TFrame")
+            grid.grid(row=row[0], column=0, sticky="we", pady=(8, 0))
+            grid.columnconfigure(0, weight=2, uniform="c")
+            grid.columnconfigure(1, weight=3, uniform="c")
+            grid.columnconfigure(2, weight=3, uniform="c")
+            for c, text in enumerate(("Traffic", "Sealed tunnels off", "Sealed tunnels on")):
+                ttk.Label(grid, text=text.upper(), style="Dim.TLabel").grid(row=0, column=c, sticky="w", padx=(0, 12), pady=(0, 6))
+            rows = (
+                ("Site with TLS 1.3 (most sites)",
+                 "Page content is protected by the site's own TLS. The site's certificate is encrypted, so the hops don't see which site it is.",
+                 "The same, and the whole reply is encrypted again as far as your exit."),
+                ("Site with TLS 1.2 (older sites)",
+                 "Page content is protected by the site's own TLS, but TLS 1.2 sends the site's certificate in the clear. The hops before your exit, and anyone watching your connection to the entry hop, can read which site it is.",
+                 "The certificate is inside the sealed tunnel too, so the site stays hidden from them."),
+                ("Site name in your request",
+                 "Hidden from the entry and middle hops.",
+                 "Hidden from the entry and middle hops."),
+                ("Plain http:// site",
+                 "Your request is hidden from the hops before the exit, but the reply comes back readable to them.",
+                 "Both directions are hidden from the hops before the exit."),
+            )
+            for r, (name, off, onv) in enumerate(rows, start=1):
+                ttk.Label(grid, text=name, wraplength=150, justify="left").grid(row=r, column=0, sticky="nw", padx=(0, 12), pady=(0, 10))
+                ttk.Label(grid, text=off, style="Dim.TLabel", wraplength=190, justify="left").grid(row=r, column=1, sticky="nw", padx=(0, 12), pady=(0, 10))
+                ttk.Label(grid, text=onv, style="Dim.TLabel", wraplength=190, justify="left").grid(row=r, column=2, sticky="nw", padx=(0, 12), pady=(0, 10))
+            row[0] += 1
+            para("Where it stops",
+                 "Sealed tunnels end at your exit hop. The exit connects to the site for you, so it can still read whatever "
+                 "isn't already protected by TLS or SSH. That is why http:// sites are upgraded to https:// by default. "
+                 "The keys are agreed under RSA, which means there is no forward secrecy and it is not post-quantum: "
+                 "someone who recorded the traffic and later got the exit's key could read it. The session's secret is stored "
+                 "on the exit and on this computer until the session expires. Sizes and timing of your traffic stay visible to the hops.")
+            para("Speed",
+                 "Opening a connection and small exchanges are usually faster when sealed, because uploads no longer "
+                 "need a public-key operation on every piece. Large downloads can be slower on a small computer such as a "
+                 "Raspberry Pi, since every byte is decrypted. Traffic grows by well under one percent.")
+            para("Good to know",
+                 "Switching it off in Settings shows a warning, and the status line says \"not sealed\" while it is off. "
+                 "It is not used when you send through an ISF, which is already encrypted to your ISF. If your exit hop "
+                 "restarts, the proxy authorizes new tunnels by itself.")
+            Btn(win.footer, text="Close", style="Primary.TButton", command=close).pack(side="right")
+            win.bind("<Escape>", lambda e: close())
+            win.protocol("WM_DELETE_WINDOW", close)
             _place(win, self.root)
 
         def restart(self):

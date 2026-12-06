@@ -188,6 +188,7 @@ class Telemetry:
     RECENT = 400
     LOG_LINES = 1000
     SERIES = 240  # seconds of history kept for the charts
+    encrypted = False  # set by a proxy started with encryption to the exit hop
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -222,7 +223,7 @@ class Telemetry:
                       "client_self": bool(client_self), "state": "opening",
                       "started": time.time(), "setup": None, "warm": False, "up": 0, "down": 0,
                       "status": None, "error": None, "ended": None, "last_active": time.time(), "idle_closed": False,
-                      "insecure": False}
+                      "insecure": False, "encrypted": self.encrypted}
             self.active[cid] = record
             self.counters["connections"] += 1
             if client and client_self:
@@ -1228,6 +1229,7 @@ class ProxyService:
         self.warm_pool, self.warm_max_age, self.warm_min_uses = warm_pool, warm_max_age, warm_min_uses
         self.timing_defense, self.initial_pins = timing_defense, list(pinned)
         self.telemetry = telemetry or TELEMETRY
+        self.telemetry.encrypted = self.encrypt  # shown on every connection the window lists
         self.session_factory = session_factory or ProxySession
         self.session = self.httpd = None
         self.host = None
@@ -1311,7 +1313,8 @@ def main():
     parser.add_argument("--config-file", default=None, help="a .ztr file in routes/ — every request goes through this route's tunnel (with --isf: optional, overrides the ISF's own route)")
     parser.add_argument("--isf", nargs="?", const="@default", default=None, metavar="NAME", help="send every connection through one of your own ISFs instead of letting the exit hop connect to the site (NAME from --list-isfs; just --isf means your default one). The ISF must allow the sites you visit. Ready tunnels are off in this mode")
     parser.add_argument("--list-isfs", action="store_true", help="list the ISFs set up on this machine and exit")
-    parser.add_argument("--encrypt", action="store_true", help="encrypt everything between this machine and the exit hop, both directions (the exit hop must support it; not used with --isf)")
+    parser.add_argument("--encrypt", action="store_true", default=None, help="encrypt everything between this machine and the exit hop, both directions (the default; not used with --isf)")
+    parser.add_argument("--no-encrypt", dest="encrypt", action="store_false", help="don't encrypt to the exit hop")
     parser.add_argument("--with-timing-defense", action="store_true", help="enable the hops' own jitter/decoy traffic for every tunnel this proxy opens")
     parser.add_argument("--no-warm-pool", action="store_true", help="don't keep a ready tunnel per target (by default one is authorized in the background after each connection, so the next one to the same host starts instantly)")
     parser.add_argument("--warm-max-age", type=float, default=WARM_MAX_AGE, help=f"seconds a ready tunnel may wait unused before it's discarded (default: {WARM_MAX_AGE})")
@@ -1333,7 +1336,7 @@ def main():
         parser.error(str(e))
     if isf and args.keep_ready:
         _log("--keep-ready is ignored through an ISF", "warn")
-    if args.encrypt and isf:
+    if args.encrypt is True and isf:
         parser.error("--encrypt is for the exit hop; --isf connections are already encrypted to your ISF")
     if args.idle_timeout and args.idle_timeout < MIN_IDLE_TIMEOUT:
         parser.error(f"--idle-timeout must be 0 (never) or at least {MIN_IDLE_TIMEOUT} seconds")
@@ -1348,7 +1351,7 @@ def main():
     service = ProxyService(args.config_file, host=host, port=args.port, warm_pool=not args.no_warm_pool,
                            warm_max_age=args.warm_max_age, warm_min_uses=args.warm_min_uses,
                            timing_defense=args.with_timing_defense, pinned=pins, idle_timeout=args.idle_timeout, isf=isf,
-                           encrypt=args.encrypt)
+                           encrypt=args.encrypt is not False and not isf)  # on unless switched off; an ISF is already encrypted
     service.start()
     print(f"ztr_proxy listening on {service.host}:{service.port} — HTTP proxy: -x http://{service.host}:{service.port}   "
           f"SOCKS5: --socks5-hostname {service.host}:{service.port}" + (f"   via ISF {isf!r}" if isf else ""))
