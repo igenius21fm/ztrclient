@@ -49,6 +49,26 @@ no HTTPS won't load while this is on; turn it off in **Settings → Security →
 Upgrade HTTP to HTTPS** for such a site, and the window then marks each
 connection that went out in the clear.
 
+**Sealed tunnels.** On by default. Everything between this computer and your
+exit hop is encrypted, in both directions, including plain HTTP and the start
+of every HTTPS connection, so the entry and middle hops see only ciphertext:
+not the site's name, not its certificate, not the page. Without it, a site
+that speaks TLS 1.2 sends its certificate across the hops in the clear, so the
+hops before the exit, and anyone watching your connection to the entry hop,
+can read which site it is; TLS 1.3 encrypts the certificate itself. It ends at
+the exit hop: the exit still reaches the site for you, so it knows which one
+and can read whatever the site's own TLS doesn't cover. The keys are agreed
+under RSA, so there is no forward secrecy and it is not post-quantum. Small
+exchanges are usually faster sealed; large downloads can be slower on a small
+computer such as a Raspberry Pi.
+
+Turn it off in **Settings → Sealed tunnels** or with `--no-encrypt`; the window
+then warns you and the status line says *not sealed*. Through an ISF it is not
+used, because that connection is already encrypted to your ISF. A padlock after
+the status shows that tunnels are sealed: click it, the *not sealed* marker, or
+**How it works** in Settings for an explanation of what the hops can see on
+TLS 1.3 and TLS 1.2 sites, where the protection stops, and its effect on speed.
+
 ## What you need
 
 - A route file in `routes/`.
@@ -64,6 +84,9 @@ tunnel service the other wrappers rely on.
 
 ## The window
 
+- **Status and title.** The status pill shows `Running · host:port`, with a
+  padlock when tunnels are sealed. The window title shows the same address and
+  the state (Running, Starting or Stopped), so the taskbar tells you at a glance.
 - **Overview, Connections and Hosts** show each connection as it opens and
   closes, how long its tunnel took to set up, the bytes each way and the hosts
   you use most. A route card shows the chain of hops with the direct round-trip
@@ -134,6 +157,7 @@ tunnel service the other wrappers rely on.
 |---|---|
 | `--config-file NAME.ztr` | the route to use (a file in `routes/`) |
 | `--host`, `--port` | the address and port to listen on |
+| `--no-encrypt` | don't encrypt to the exit hop (sealed tunnels are on by default; `--encrypt` is accepted and does nothing extra; not used with `--isf`) |
 | `--keep-ready HOST[:PORT]` | keep a ready tunnel to this host at all times (repeatable; port defaults to 443) |
 | `--no-warm-pool` | don't prepare tunnels ahead of time |
 | `--warm-max-age SECONDS` | how long a ready tunnel may wait unused (default 150) |
