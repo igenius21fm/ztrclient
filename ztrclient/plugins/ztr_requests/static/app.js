@@ -877,7 +877,27 @@ $(function () {
   function syncIsfUi() {
     const on = !!$('#isfSelect').val();
     $('#entryPort').prop('disabled', on);
+    $('#sealedTunnels').prop('disabled', on);  // through an ISF the connection is already encrypted to the ISF
+    syncSealedNote();
   }
+  // Sealed tunnels: everything between this computer and the exit hop is encrypted, both ways. On unless switched off,
+  // and the choice is kept for next time.
+  function syncSealedNote() {
+    const $note = $('#sealedNote');
+    if ($('#isfSelect').val()) {
+      $note.removeClass('warn').text('Not used through an ISF: that connection is already encrypted to your ISF.');
+    } else if ($('#sealedTunnels').is(':checked')) {
+      $note.removeClass('warn').text('Encrypts what you send and what comes back, as far as the exit hop, so the hops before it can\u2019t read it. The exit still reads what isn\u2019t https.');
+    } else {
+      $note.addClass('warn').text('\u26A0 Off \u2014 the entry and middle hops can read what isn\u2019t https, and a TLS 1.2 site\u2019s certificate shows which site you reached. Leave this on unless you must.');
+    }
+  }
+  try { if (localStorage.getItem('ztr_requests_sealed') === '0') $('#sealedTunnels').prop('checked', false); } catch (e) { /* storage blocked: stays on */ }
+  $('#sealedTunnels').on('change', function () {
+    try { localStorage.setItem('ztr_requests_sealed', this.checked ? '1' : '0'); } catch (e) { /* not kept */ }
+    syncSealedNote();
+  });
+  syncSealedNote();
   function loadIsfs(preferred) {
     return $.get('/api/isfs').done((res) => {
       isfList = res.isfs || [];
@@ -1134,6 +1154,7 @@ $(function () {
       }
       res.sessions.forEach((p) => {
         const flagParts = [p.with_timing_defense ? 'timing-defense' : 'plain'];
+        flagParts.push(p.sealed ? 'sealed' : (p.isf ? 'ISF-encrypted' : 'not sealed'));
         if (p.verify === false) flagParts.push('TLS unverified');
         if (p.client_cert) flagParts.push('client cert');
         flagParts.push(p.isf ? `via ISF ${p.isf}` : (p.entry_port ? `entry port ${p.entry_port}` : 'auto port'));
@@ -1178,6 +1199,7 @@ $(function () {
       entry_port: parseInt($('#entryPort').val(), 10) || undefined,
       target_port: parseInt($('#targetPort').val(), 10) || undefined,
       with_timing_defense: $('#withTimingDefense').is(':checked'),
+      sealed: $('#sealedTunnels').is(':checked'),
       timeout: parseFloat($('#timeoutInput').val()) || undefined,
       verify: $('#verifyTls').is(':checked'),
       client_cert: $('#clientCertPath').val().trim() || undefined,
@@ -1599,6 +1621,7 @@ $(function () {
     else if (entryPort) params.set('entry_port', entryPort);
     if (port) params.set('port', String(port));
     if (withTimingDefense) params.set('with_timing_defense', '1');
+    if (!$('#sealedTunnels').is(':checked')) params.set('sealed', '0');
     if (timeout) params.set('timeout', String(timeout));
     if (!verify) params.set('verify', '0');
     if (clientCert) params.set('client_cert', clientCert);
@@ -2055,6 +2078,7 @@ $(function () {
       entry_port: parseInt($('#entryPort').val(), 10) || undefined,
       port: parseInt($('#targetPort').val(), 10) || undefined,
       with_timing_defense: $('#withTimingDefense').is(':checked'),
+      sealed: $('#sealedTunnels').is(':checked'),
       timeout: parseFloat($('#timeoutInput').val()) || undefined,
       verify: $('#verifyTls').is(':checked'),
       client_cert: $('#clientCertPath').val().trim() || undefined,

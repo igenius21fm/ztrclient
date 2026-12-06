@@ -304,6 +304,18 @@ instead of being buffered through the same request/response cycle as
 everything else. Per-request timeout, TLS verification, and client
 certificate are all composer options, not just `ztr_https.py` defaults.
 
+**Sealed tunnels** are on by default: everything between this computer and your
+exit hop is encrypted, in both directions, so the entry and middle hops can't
+read the replies. Without it, a site that speaks TLS 1.2 sends its certificate
+across the hops in the clear, which shows which site you reached; TLS 1.3
+encrypts the certificate itself. It ends at the exit hop, which still reaches
+the site for you and can read whatever isn't already protected by TLS or SSH.
+The **Sealed tunnels** checkbox sits under the route settings; unticking it
+shows a warning, the choice is kept in your browser, and the **Conns** tab marks
+each tunnel *sealed* or *not sealed*. It isn't used when you send through an ISF,
+which is already encrypted to your ISF. The same switch is `sealed` on `/api/send`
+and `sealed=0` on the streaming URL.
+
 Attach a `.txt` query file (one value per line) and reference it anywhere
 in the request as `$$QF$$` to fire one request per line instead of one.
 `$$QF::<...>$$` — `code`/`body_contains`/`headers[Name]` predicates, `=
@@ -330,7 +342,7 @@ startup; pick whichever's in `routes/` per request, from the UI itself.
 `static/` next to `server.py` is its frontend (plain CSS/JS, no build
 step); `session_manager.py`/`history_store.py`/`environment_store.py`/
 `collection_store.py`/`batch_store.py` are its own small sqlite-backed
-state (one `ztr_https.Session` per route+timing-defense+verify+cert
+state (one `ztr_https.Session` per route+timing-defense+verify+cert+sealed
 combination, request history, named environments, saved requests, batch
 run results) — all local to this directory, no shared database with
 anything else here.

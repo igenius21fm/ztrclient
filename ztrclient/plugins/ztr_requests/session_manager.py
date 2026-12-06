@@ -34,16 +34,19 @@ class SessionManager:
     # choice needs its own Session, and auto must never quietly reuse a
     # connection that was opened on a lane someone chose by hand.
     #
+    # encrypt (sealed tunnels: everything to the exit hop is encrypted, both ways) is part of the key too: a Session
+    # either seals every connection it opens or none, so a different choice needs its own Session.
+    #
     # isf (None = the exit hop connects to the site) is part of the key as well:
     # a Session sends every connection through one ISF or none, so a different
     # choice needs its own Session, and a plain route must never quietly reuse
     # a connection that was opened through an ISF (or the other way round).
     @staticmethod
-    def _key(config_file, with_timing_defense, verify=True, cert=None, entry_port=None, isf=None):
-        return (config_file, bool(with_timing_defense), verify, cert, entry_port, isf or None)
+    def _key(config_file, with_timing_defense, verify=True, cert=None, entry_port=None, isf=None, encrypt=False):
+        return (config_file, bool(with_timing_defense), verify, cert, entry_port, isf or None, bool(encrypt) and not isf)
 
-    def get_or_create(self, config_file, with_timing_defense=False, verify=True, cert=None, entry_port=None, isf=None):
-        key = self._key(config_file, with_timing_defense, verify, cert, entry_port, isf)
+    def get_or_create(self, config_file, with_timing_defense=False, verify=True, cert=None, entry_port=None, isf=None, encrypt=False):
+        key = self._key(config_file, with_timing_defense, verify, cert, entry_port, isf, encrypt)
         with self._lock:
             session = self._sessions.get(key)
             if session is None:
@@ -54,15 +57,16 @@ class SessionManager:
                     cert=cert,
                     entry_port=entry_port,
                     isf=isf or None,
+                    encrypt=bool(encrypt) and not isf,  # an ISF connection is already encrypted to the ISF
                 )
                 self._sessions[key] = session
             return session
 
-    def drop(self, config_file, with_timing_defense=False, verify=True, cert=None, entry_port=None, isf=None):
+    def drop(self, config_file, with_timing_defense=False, verify=True, cert=None, entry_port=None, isf=None, encrypt=False):
         """Evicts a cached Session (e.g. after a request against it fails)
         so the next request opens fresh tunnels instead of reusing
         connections that may now be wedged."""
-        key = self._key(config_file, with_timing_defense, verify, cert, entry_port, isf)
+        key = self._key(config_file, with_timing_defense, verify, cert, entry_port, isf, encrypt)
         with self._lock:
             session = self._sessions.pop(key, None)
         if session is not None:
@@ -73,7 +77,7 @@ class SessionManager:
         with self._lock:
             items = list(self._sessions.items())
         out = []
-        for (config_file, with_timing_defense, verify, cert, entry_port, isf), session in items:
+        for (config_file, with_timing_defense, verify, cert, entry_port, isf, encrypt), session in items:
             origins = [f"{scheme}://{host}:{port}" for (scheme, host, port) in session._connections]
             out.append({
                 "config_file": config_file,
@@ -90,6 +94,8 @@ class SessionManager:
                 "entry_port": entry_port,
                 # None = a plain route. Re-POSTed with the row, like the fields above.
                 "isf": isf,
+                # True = sealed tunnels; re-POSTed with the row as "sealed", like the fields above.
+                "sealed": encrypt,
                 "origins": origins,
             })
         return out

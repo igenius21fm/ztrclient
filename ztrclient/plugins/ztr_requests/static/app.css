@@ -104,6 +104,9 @@ html, body {
   color: var(--muted);
   margin: 10px 0 5px;
 }
+.sealed-check { margin-top: 14px; }
+.sealed-note { font-size: 12px; opacity: 0.75; margin: 0 0 12px 24px; line-height: 1.4; }
+.sealed-note.warn { color: #ffb340; opacity: 1; }
 .field-label .hint { font-weight: 400; opacity: 0.7; text-transform: none; letter-spacing: 0; }
 
 .field-input, select.field-input {

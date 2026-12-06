@@ -565,6 +565,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 entry_port=body["entry_port"] if isinstance(body.get("entry_port"), int) else None,
                 # Same: it only has to match the key a Session was stored under.
                 isf=(body.get("isf") or None) if isinstance(body.get("isf"), str) else None,
+                encrypt=body.get("sealed") is True,
             )
             self._send_json(200, {"ok": True})
         else:
@@ -682,6 +683,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         headers = body.get("headers") or {}
         req_body = body.get("body")
         with_timing_defense = bool(body.get("with_timing_defense"))
+        sealed = body.get("sealed", True) is not False  # sealed tunnels are on unless the request says otherwise
         raw_port = body.get("port")
         try:
             port = int(raw_port) if raw_port not in (None, "") else None
@@ -736,6 +738,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cert=client_cert,
             entry_port=entry_port,
             isf=isf,
+            encrypt=sealed and not isf,
         )
         session = sessions.get_or_create(**session_kwargs)
 
@@ -812,6 +815,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = (qs.get("url", [""])[0]).strip()
         config_file = (qs.get("config_file", [""])[0]).strip()
         with_timing_defense = qs.get("with_timing_defense", ["0"])[0] in ("1", "true", "True")
+        sealed = qs.get("sealed", ["1"])[0] not in ("0", "false", "False")  # on unless the page turned it off
         raw_port = qs.get("port", [""])[0]
         raw_headers = qs.get("headers", [""])[0]
         raw_timeout = qs.get("timeout", [""])[0]
@@ -868,6 +872,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cert=client_cert,
             entry_port=entry_port,
             isf=isf,
+            encrypt=sealed and not isf,
         )
         session = sessions.get_or_create(**session_kwargs)
 
